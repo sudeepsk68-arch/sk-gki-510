@@ -6,7 +6,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define DEV_PATH "/dev/sk_ro_mem"
+#define DEV_PATH "/dev/hw_mm_ctl"
 
 struct ro_copy_req {
     int32_t pid;
@@ -16,7 +16,20 @@ struct ro_copy_req {
     uint64_t size;
 };
 
-#define IOCTL_READ_MEM _IOWR('S', 0x44, struct ro_copy_req)
+struct ro_batch_item {
+    uint64_t addr;
+    uint64_t buf;
+    uint64_t size;
+};
+
+struct ro_batch_req {
+    int32_t pid;
+    uint32_t count;
+    uint64_t items;
+};
+
+#define IOCTL_READ_MEM       _IOWR('S', 0x44, struct ro_copy_req)
+#define IOCTL_READ_MEM_BATCH _IOWR('S', 0x45, struct ro_batch_req)
 
 static uint64_t find_module_base(pid_t pid, const char* mod_name) {
     char path[64];
@@ -56,7 +69,7 @@ int main(int argc, char** argv) {
 
     int fd = open(DEV_PATH, O_RDWR);
     if (fd < 0) {
-        std::perror("open /dev/sk_ro_mem");
+        std::perror("open " DEV_PATH);
         return 3;
     }
 
@@ -73,13 +86,26 @@ int main(int argc, char** argv) {
         return 4;
     }
 
-    std::printf("PID %d | %s base: 0x%llx | ELF bytes: ",
+    uint8_t b1[4] = {0};
+    uint8_t b2[4] = {0};
+    ro_batch_item items[2]{
+        {base, reinterpret_cast<uint64_t>(b1), sizeof(b1)},
+        {base + 4, reinterpret_cast<uint64_t>(b2), sizeof(b2)},
+    };
+    ro_batch_req breq{};
+    breq.pid = pid;
+    breq.count = 2;
+    breq.items = reinterpret_cast<uint64_t>(items);
+
+    int batch_ok = (ioctl(fd, IOCTL_READ_MEM_BATCH, &breq) == 0);
+
+    std::printf("PID %d | %s base: 0x%llx | ELF: ",
                 pid, mod, static_cast<unsigned long long>(base));
     for (int i = 0; i < 8; ++i) {
         std::printf("%02x ", header[i]);
     }
-    std::printf("\n");
+    std::printf("| batch: %s\n", batch_ok ? "OK" : "FAIL");
 
     close(fd);
-    return 0;
+    return batch_ok ? 0 : 5;
 }
