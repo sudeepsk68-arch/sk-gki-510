@@ -8,6 +8,7 @@ on:
       - 'ro_driver.c'
       - 'ro_probe.cpp'
       - 'ro_reader.cpp'
+      - 'ro_overlay.cpp'
       - '.github/workflows/build_ko.yml'
 
 jobs:
@@ -39,15 +40,25 @@ jobs:
               ls -la /workspace/ro_driver.ko
             '
 
-      - name: Build ro_probe and ro_reader (ARM64 Android NDK)
+      - name: Build ARM64 NDK Binaries (ro_probe, ro_reader, ro_overlay)
         run: |
+          git clone --depth=1 https://github.com/AFan4724/AndroidSurfaceImgui-Enhanced.git /tmp/asi
+          HDR_PATH="$(find /tmp/asi -name ANativeWindowCreator.h | head -n 1)"
+          HDR_DIR="$(dirname "$HDR_PATH")"
+          echo "Using ANativeWindowCreator.h from $HDR_DIR"
+
           NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}"
           TOOLBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -O2 -Wall -Wextra -static-libstdc++ ro_probe.cpp -o ro_probe
-          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -O2 -Wall -Wextra -static-libstdc++ ro_reader.cpp -o ro_reader
-          "$TOOLBIN/llvm-strip" ro_probe ro_reader
-          file ro_probe ro_reader
-          ls -la ro_probe ro_reader
+
+          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -std=c++17 -O2 -Wall -Wextra -static-libstdc++ ro_probe.cpp -o ro_probe
+          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -std=c++17 -O2 -Wall -Wextra -static-libstdc++ ro_reader.cpp -o ro_reader
+          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -std=c++17 -O2 -Wall -Wextra -static-libstdc++ \
+            -isystem "$HDR_DIR" -isystem /tmp/asi/jni/include \
+            ro_overlay.cpp -o ro_overlay -landroid -lEGL -lGLESv3 -llog -ldl -lm
+
+          "$TOOLBIN/llvm-strip" ro_probe ro_reader ro_overlay
+          file ro_probe ro_reader ro_overlay
+          ls -la ro_probe ro_reader ro_overlay
 
       - name: Upload ro_driver.ko
         uses: actions/upload-artifact@v4
@@ -66,3 +77,9 @@ jobs:
         with:
           name: ro_reader-arm64
           path: ro_reader
+
+      - name: Upload ro_overlay
+        uses: actions/upload-artifact@v4
+        with:
+          name: ro_overlay-arm64
+          path: ro_overlay
