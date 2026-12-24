@@ -19,18 +19,19 @@ jobs:
           docker run --rm \
             -v "$PWD:/workspace" \
             -w /workspace/driver \
-            ghcr.io/ylarod/ddk-min:android12-5.10 \
+            ghcr.io/ylarod/ddk-min:android12-5.10-20260828 \
             bash -lc '
               set -e
+              ls -la /workspace/driver
               KDIR="${KDIR:-/opt/ddk/kdir/android12-5.10}"
               if [ ! -d "$KDIR" ]; then
-                KDIR="$(dirname "$(find / -maxdepth 4 -name Module.symvers 2>/dev/null | head -n 1)")"
+                KDIR="$(dirname "$(find /opt -maxdepth 4 -name Module.symvers 2>/dev/null | head -n 1)")"
               fi
               echo "Using KDIR=$KDIR"
               TARGET_REL="5.10.246-android12-9-00012-g730d06ec05ff-ab15159037"
               printf "#define UTS_RELEASE \"%s\"\n" "$TARGET_REL" > "$KDIR/include/generated/utsrelease.h"
               printf "%s\n" "$TARGET_REL" > "$KDIR/include/config/kernel.release"
-              make -C "$KDIR" M=/workspace/driver modules -j"$(nproc)"
+              make -C "$KDIR" M=/workspace/driver ARCH=arm64 LLVM=1 modules -j"$(nproc)"
               if command -v llvm-strip >/dev/null 2>&1; then
                 llvm-strip --strip-debug /workspace/driver/ro_driver.ko
               fi
