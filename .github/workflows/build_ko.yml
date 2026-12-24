@@ -7,6 +7,7 @@ on:
       - 'Makefile'
       - 'ro_driver.c'
       - 'ro_probe.cpp'
+      - 'ro_reader.cpp'
       - '.github/workflows/build_ko.yml'
 
 jobs:
@@ -38,17 +39,15 @@ jobs:
               ls -la /workspace/ro_driver.ko
             '
 
-      - name: Build ro_probe (ARM64 Android NDK)
+      - name: Build ro_probe and ro_reader (ARM64 Android NDK)
         run: |
           NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}"
           TOOLBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          "$TOOLBIN/clang++" \
-            --target=aarch64-linux-android29 \
-            -O2 -Wall -Wextra -static-libstdc++ \
-            ro_probe.cpp -o ro_probe
-          "$TOOLBIN/llvm-strip" ro_probe
-          file ro_probe
-          ls -la ro_probe
+          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -O2 -Wall -Wextra -static-libstdc++ ro_probe.cpp -o ro_probe
+          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -O2 -Wall -Wextra -static-libstdc++ ro_reader.cpp -o ro_reader
+          "$TOOLBIN/llvm-strip" ro_probe ro_reader
+          file ro_probe ro_reader
+          ls -la ro_probe ro_reader
 
       - name: Upload ro_driver.ko
         uses: actions/upload-artifact@v4
@@ -61,3 +60,9 @@ jobs:
         with:
           name: ro_probe-arm64
           path: ro_probe
+
+      - name: Upload ro_reader
+        uses: actions/upload-artifact@v4
+        with:
+          name: ro_reader-arm64
+          path: ro_reader
