@@ -63,6 +63,19 @@ static bool is_valid_vmatrix(const float m[16]) {
     return xy > 0.1f && xy < 20.0f;
 }
 
+static bool world_to_screen(const float m[16], const FVector& wpos,
+                            float sw, float sh, float& sx, float& sy, float& out_w) {
+    float w = wpos.x * m[3] + wpos.y * m[7] + wpos.z * m[11] + m[15];
+    if (!std::isfinite(w) || w < 10.0f) return false;
+    float x = wpos.x * m[0] + wpos.y * m[4] + wpos.z * m[8] + m[12];
+    float y = wpos.x * m[1] + wpos.y * m[5] + wpos.z * m[9] + m[13];
+    float inv_w = 1.0f / w;
+    sx = (sw * 0.5f) * (1.0f + x * inv_w);
+    sy = (sh * 0.5f) * (1.0f - y * inv_w);
+    out_w = w;
+    return std::isfinite(sx) && std::isfinite(sy);
+}
+
 class MemClient {
 public:
     MemClient(int fd, pid_t pid) : fd_(fd), pid_(pid) {}
@@ -74,13 +87,11 @@ public:
         while (done < size) {
             size_t chunk = size - done;
             if (chunk > MAX_SINGLE_READ) chunk = MAX_SINGLE_READ;
-
             ro_copy_req req{};
             req.pid = pid_;
             req.addr = addr + done;
             req.buf = reinterpret_cast<uint64_t>(dst + done);
             req.size = chunk;
-
             if (ioctl(fd_, IOCTL_READ_MEM, &req) != 0) return false;
             done += chunk;
         }
@@ -97,12 +108,10 @@ public:
         while (idx < items.size()) {
             size_t n = items.size() - idx;
             if (n > MAX_BATCH_ITEMS) n = MAX_BATCH_ITEMS;
-
             ro_batch_req breq{};
             breq.pid = pid_;
             breq.count = static_cast<uint32_t>(n);
             breq.items = reinterpret_cast<uint64_t>(items.data() + idx);
-
             if (ioctl(fd_, IOCTL_READ_MEM_BATCH, &breq) != 0) return false;
             idx += n;
         }
@@ -150,16 +159,11 @@ static std::unordered_map<std::string, uint64_t> load_offsets(const char* cfg_pa
         char* p = line;
         while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
         if (*p == '\0' || *p == '#') continue;
-
         char* eq = std::strchr(p, '=');
         if (!eq) continue;
         *eq = '\0';
-
         char* k_end = eq - 1;
-        while (k_end >= p && std::isspace(static_cast<unsigned char>(*k_end))) {
-            *k_end-- = '\0';
-        }
-
+        while (k_end >= p && std::isspace(static_cast<unsigned char>(*k_end))) *k_end-- = '\0';
         char* v = eq + 1;
         while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
         map[std::string(p)] = std::strtoull(v, nullptr, 0);
@@ -174,28 +178,13 @@ static uint64_t resolve_gworld(const MemClient& mem, uint64_t base,
         auto it = cfg.find(k);
         return (it != cfg.end()) ? it->second : 0ULL;
     };
-
     uint64_t ptr_off = off("GWorldPtr");
     if (ptr_off) {
-        uint64_t tmp = 0;
-        if (!mem.read(base + ptr_off, tmp) || !is_valid_ptr(tmp)) {
-            std::fprintf(stderr, "GWorldPtr read failed: base+0x%llx -> 0x%llx\n",
-                         static_cast<unsigned long long>(ptr_off),
-                         static_cast<unsigned long long>(tmp));
-            return 0;
-        }
-        uint64_t sub = off("GWorldSub");
-        uint64_t gw = 0;
-        if (!mem.read(tmp - sub, gw) || !is_valid_ptr(gw)) {
-            std::fprintf(stderr, "GWorldSub deref failed: (0x%llx - 0x%llx) -> 0x%llx\n",
-                         static_cast<unsigned long long>(tmp),
-                         static_cast<unsigned long long>(sub),
-                         static_cast<unsigned long long>(gw));
-            return 0;
-        }
+        uint64_t tmp = 0, gw = 0;
+        if (!mem.read(base + ptr_off, tmp) || !is_valid_ptr(tmp)) return 0;
+        if (!mem.read(tmp - off("GWorldSub"), gw) || !is_valid_ptr(gw)) return 0;
         return gw;
     }
-
     uint64_t direct = off("GWorld");
     if (direct) {
         uint64_t gw = 0;
@@ -204,63 +193,25 @@ static uint64_t resolve_gworld(const MemClient& mem, uint64_t base,
     return 0;
 }
 
-static void check_vmatrix(const MemClient& mem, uint64_t base,
-                          const std::unordered_map<std::string, uint64_t>& cfg) {
+static bool resolve_vmatrix(const MemClient& mem, uint64_t base,
+                            const std::unordered_map<std::string, uint64_t>& cfg,
+                            float mat[16]) {
     auto off = [&](const char* k) -> uint64_t {
         auto it = cfg.find(k);
         return (it != cfg.end()) ? it->second : 0ULL;
     };
-
     uint64_t vp = off("VMatrixPtr");
     uint64_t vadd = off("VMatrixAdd");
     uint64_t vm = off("ViewMatrix");
-    if (!vp) {
-        std::printf("VMatrixPtr is 0x0 (skipped)\n");
-        return;
-    }
+    if (!vp) return false;
 
-    uint64_t v1 = 0;
-    if (!mem.read(base + vp, v1) || !is_valid_ptr(v1)) {
-        std::printf("VMatrixPtr invalid: base+0x%llx -> 0x%llx\n",
-                    static_cast<unsigned long long>(vp),
-                    static_cast<unsigned long long>(v1));
-        return;
+    uint64_t v1 = 0, v2 = 0;
+    if (!mem.read(base + vp, v1) || !is_valid_ptr(v1)) return false;
+    if (vm == 0) {
+        return mem.read_raw(v1 + vadd, mat, sizeof(float) * 16) && is_valid_vmatrix(mat);
     }
-
-    float mat[16]{};
-    uint64_t v2 = 0;
-    bool has_v2 = mem.read(v1 + vadd, v2) && is_valid_ptr(v2);
-
-    if (has_v2 && vm && mem.read_raw(v2 + vm, mat, sizeof(mat)) && is_valid_vmatrix(mat)) {
-        std::printf("ViewMatrix OK at *(v1+0x%llx)+0x%llx | m[3,7,11,15]=(%.3f, %.3f, %.3f, %.1f)\n",
-                    static_cast<unsigned long long>(vadd),
-                    static_cast<unsigned long long>(vm),
-                    mat[3], mat[7], mat[11], mat[15]);
-        return;
-    }
-
-    if (mem.read_raw(v1 + vadd, mat, sizeof(mat)) && is_valid_vmatrix(mat)) {
-        std::printf("ViewMatrix FOUND directly at v1+0x%llx (set ViewMatrix = 0x0)!\n",
-                    static_cast<unsigned long long>(vadd));
-        return;
-    }
-
-    if (has_v2) {
-        std::printf("Configured ViewMatrix invalid; scanning v2=0x%llx + 0x0..0xB00...\n",
-                    static_cast<unsigned long long>(v2));
-        for (uint64_t probe = 0; probe <= 0xB00; probe += 0x10) {
-            if (mem.read_raw(v2 + probe, mat, sizeof(mat)) && is_valid_vmatrix(mat)) {
-                std::printf("  -> Candidate ViewMatrix = 0x%llx | m[3,7,11,15]=(%.3f, %.3f, %.3f, %.1f)\n",
-                            static_cast<unsigned long long>(probe),
-                            mat[3], mat[7], mat[11], mat[15]);
-            }
-        }
-    } else {
-        std::printf("v1=0x%llx, *(v1+0x%llx)=0x%llx (not a pointer)\n",
-                    static_cast<unsigned long long>(v1),
-                    static_cast<unsigned long long>(vadd),
-                    static_cast<unsigned long long>(v2));
-    }
+    if (!mem.read(v1 + vadd, v2) || !is_valid_ptr(v2)) return false;
+    return mem.read_raw(v2 + vm, mat, sizeof(float) * 16) && is_valid_vmatrix(mat);
 }
 
 static int run_dump(const MemClient& mem, uint64_t base, const char* cfg_path) {
@@ -275,7 +226,9 @@ static int run_dump(const MemClient& mem, uint64_t base, const char* cfg_path) {
         return (it != cfg.end()) ? it->second : 0ULL;
     };
 
-    check_vmatrix(mem, base, cfg);
+    float mat[16]{};
+    bool vm_ok = resolve_vmatrix(mem, base, cfg, mat);
+    std::printf("ViewMatrix: %s\n", vm_ok ? "OK" : "INVALID");
 
     uint64_t gworld_ptr = resolve_gworld(mem, base, cfg);
     if (!gworld_ptr) {
@@ -285,22 +238,14 @@ static int run_dump(const MemClient& mem, uint64_t base, const char* cfg_path) {
 
     uint64_t level = 0;
     if (!mem.read(gworld_ptr + off("PersistentLevel"), level) || !is_valid_ptr(level)) {
-        std::fprintf(stderr, "PersistentLevel invalid (gw=0x%llx -> level=0x%llx)\n",
-                     static_cast<unsigned long long>(gworld_ptr),
-                     static_cast<unsigned long long>(level));
+        std::fprintf(stderr, "PersistentLevel invalid\n");
         return 5;
     }
 
-    struct TArrayHeader {
-        uint64_t data;
-        int32_t count;
-        int32_t max;
-    } arr{};
-
+    struct TArrayHeader { uint64_t data; int32_t count; int32_t max; } arr{};
     if (!mem.read(level + off("Actors"), arr) || !is_valid_ptr(arr.data) ||
         arr.count <= 0 || arr.count > 4096) {
-        std::fprintf(stderr, "Actor TArray invalid (data=0x%llx count=%d)\n",
-                     static_cast<unsigned long long>(arr.data), arr.count);
+        std::fprintf(stderr, "Actor TArray invalid (count=%d)\n", arr.count);
         return 6;
     }
 
@@ -309,7 +254,7 @@ static int run_dump(const MemClient& mem, uint64_t base, const char* cfg_path) {
                 static_cast<unsigned long long>(level),
                 arr.count);
 
-    int cap = (arr.count > 300) ? 300 : arr.count;
+    int cap = (arr.count > 1024) ? 1024 : arr.count;
     std::vector<uint64_t> actors(static_cast<size_t>(cap), 0);
     if (!mem.read_raw(arr.data, actors.data(), actors.size() * sizeof(uint64_t))) {
         std::fprintf(stderr, "Failed reading actor pointer array\n");
@@ -321,32 +266,37 @@ static int run_dump(const MemClient& mem, uint64_t base, const char* cfg_path) {
     uint64_t off_hp = off("Health");
     uint64_t off_team = off("TeamID");
 
-    int printed = 0;
-    for (int i = 0; i < cap && printed < 20; ++i) {
+    int found = 0;
+    for (int i = 0; i < cap; ++i) {
         uint64_t a = actors[static_cast<size_t>(i)];
         if (!is_valid_ptr(a)) continue;
 
         uint64_t root = 0;
         float hp = 0.0f;
-        int32_t team = -1;
-
+        int32_t team = -999;
         std::vector<ro_batch_item> batch;
         batch.push_back({a + off_root, reinterpret_cast<uint64_t>(&root), sizeof(root)});
         if (off_hp) batch.push_back({a + off_hp, reinterpret_cast<uint64_t>(&hp), sizeof(hp)});
         if (off_team) batch.push_back({a + off_team, reinterpret_cast<uint64_t>(&team), sizeof(team)});
 
-        if (!mem.read_batch(batch)) continue;
-        if (!is_valid_ptr(root) || hp <= 0.0f || hp > 200.0f) continue;
+        if (!mem.read_batch(batch) || !is_valid_ptr(root)) continue;
+        if (!std::isfinite(hp) || hp < 1.5f || hp > 200.0f) continue;
 
         FVector loc{0, 0, 0};
         if (!mem.read(root + off_loc, loc)) continue;
+        if (!std::isfinite(loc.x) || !std::isfinite(loc.y) || !std::isfinite(loc.z)) continue;
+        if (std::fabs(loc.x) < 1.0f && std::fabs(loc.y) < 1.0f) continue;
 
-        std::printf("  Actor[%d] 0x%llx | Team=%d | HP=%.1f | Pos=(%.1f, %.1f, %.1f)\n",
-                    i, static_cast<unsigned long long>(a), team, hp, loc.x, loc.y, loc.z);
-        ++printed;
+        float sx = 0, sy = 0, sw_w = 0;
+        bool on_scr = vm_ok && world_to_screen(mat, loc, 2560.0f, 1600.0f, sx, sy, sw_w);
+        std::printf("  [%d] 0x%llx | Team=%d | HP=%.1f | Pos=(%.0f,%.0f,%.0f) | W2S=%s (%.0f,%.0f) d=%.1fm\n",
+                    i, static_cast<unsigned long long>(a), team, hp,
+                    loc.x, loc.y, loc.z,
+                    on_scr ? "YES" : "NO", sx, sy, sw_w * 0.01f);
+        ++found;
     }
 
-    std::printf("Valid living actors printed: %d\n", printed);
+    std::printf("Clean living actors found: %d (out of %d)\n", found, cap);
     return 0;
 }
 
