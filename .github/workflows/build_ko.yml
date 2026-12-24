@@ -1,0 +1,45 @@
+name: Build GKI 5.10.246 Driver
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'driver/**'
+      - '.github/workflows/build_ko.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build ro_driver.ko with Android 12 5.10 DDK
+        run: |
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            -w /workspace/driver \
+            ghcr.io/ylarod/ddk-min:android12-5.10 \
+            bash -lc '
+              set -e
+              KDIR="${KDIR:-/opt/ddk/kdir/android12-5.10}"
+              if [ ! -d "$KDIR" ]; then
+                KDIR="$(dirname "$(find / -maxdepth 4 -name Module.symvers 2>/dev/null | head -n 1)")"
+              fi
+              echo "Using KDIR=$KDIR"
+              TARGET_REL="5.10.246-android12-9-00012-g730d06ec05ff-ab15159037"
+              printf "#define UTS_RELEASE \"%s\"\n" "$TARGET_REL" > "$KDIR/include/generated/utsrelease.h"
+              printf "%s\n" "$TARGET_REL" > "$KDIR/include/config/kernel.release"
+              make -C "$KDIR" M=/workspace/driver modules -j"$(nproc)"
+              if command -v llvm-strip >/dev/null 2>&1; then
+                llvm-strip --strip-debug /workspace/driver/ro_driver.ko
+              fi
+              ls -la /workspace/driver/ro_driver.ko
+              strings /workspace/driver/ro_driver.ko | grep vermagic || true
+            '
+
+      - name: Upload ro_driver.ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: ro_driver-arm64
+          path: driver/ro_driver.ko
