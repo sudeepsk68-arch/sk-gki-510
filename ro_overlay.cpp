@@ -61,6 +61,7 @@ struct PlayerCandidate {
     uint64_t actor;
     int32_t team;
     float hp;
+    FVector pos;
     float fx, fy;
     float hx, hy;
     float depth_cm;
@@ -415,6 +416,7 @@ private:
 
 int main(int argc, char** argv) {
     bool test_mode = false;
+    bool training_mode = false;
     bool hide_capture = false;
     int width = 2560;
     int height = 1600;
@@ -425,6 +427,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--test") == 0) {
             test_mode = true;
+        } else if (std::strcmp(argv[i], "--training") == 0) {
+            training_mode = true;
         } else if (std::strcmp(argv[i], "--hide-capture") == 0) {
             hide_capture = true;
         } else if (std::strcmp(argv[i], "--w") == 0 && i + 1 < argc) {
@@ -444,7 +448,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "Usage:\n"
                      "  %s --test [--w 2560 --h 1600 --sec 15]\n"
-                     "  %s <pid> [--cfg /data/local/tmp/offsets.cfg --w 2560 --h 1600 --hide-capture]\n",
+                     "  %s <pid> [--cfg /data/local/tmp/offsets.cfg --w 2560 --h 1600 --training --hide-capture]\n",
                      argv[0], argv[0]);
         return 1;
     }
@@ -491,6 +495,7 @@ int main(int argc, char** argv) {
 
     auto t_start = std::chrono::steady_clock::now();
     int32_t local_team = -1;
+    uint64_t frame = 0;
     std::vector<PlayerCandidate> players;
     players.reserve(64);
 
@@ -513,6 +518,11 @@ int main(int argc, char** argv) {
             uint64_t gworld = resolve_gworld(mem, ue4_base, cfg);
             uint64_t level = 0;
             bool vm_ok = resolve_vmatrix(mem, ue4_base, cfg, view_mat);
+
+            int total_actors = 0;
+            int hp_ok = 0;
+            int team_ok = 0;
+            int w2s_ok = 0;
             int drawn = 0;
             players.clear();
 
@@ -521,9 +531,10 @@ int main(int argc, char** argv) {
                 struct TArrayHeader { uint64_t data; int32_t count; int32_t max; } arr{};
                 if (mem.read(level + off("Actors"), arr) && is_valid_ptr(arr.data) &&
                     arr.count > 0 && arr.count <= 4096) {
+                    total_actors = arr.count;
                     if (arr.count < 10) local_team = -1;
 
-                    int cap = (arr.count > 512) ? 512 : arr.count;
+                    int cap = (arr.count > 1024) ? 1024 : arr.count;
                     std::vector<uint64_t> actors(static_cast<size_t>(cap), 0);
                     if (mem.read_raw(arr.data, actors.data(), actors.size() * sizeof(uint64_t))) {
                         uint64_t off_root = off("RootComponent");
@@ -537,16 +548,20 @@ int main(int argc, char** argv) {
 
                             uint64_t root = 0;
                             float hp = 0.0f;
-                            int32_t team = -1;
+                            int32_t team = -999;
                             std::vector<ro_batch_item> batch;
                             batch.push_back({a + off_root, reinterpret_cast<uint64_t>(&root), sizeof(root)});
                             if (off_hp) batch.push_back({a + off_hp, reinterpret_cast<uint64_t>(&hp), sizeof(hp)});
                             if (off_team) batch.push_back({a + off_team, reinterpret_cast<uint64_t>(&team), sizeof(team)});
                             if (!mem.read_batch(batch) || !is_valid_ptr(root)) continue;
 
-                            /* Strict player/bot filter: reject NaN, subnormal 0.0, 1.0 props, invalid TeamID */
                             if (!std::isfinite(hp) || hp < 1.5f || hp > 150.0f) continue;
-                            if (team < 1 || team > 10000) continue;
+                            ++hp_ok;
+
+                            bool valid_team = (team >= 1 && team <= 10000);
+                            if (training_mode && (team == -1 || team == 0)) valid_team = true;
+                            if (!valid_team) continue;
+                            ++team_ok;
 
                             FVector loc{0, 0, 0};
                             if (!mem.read(root + off_loc, loc)) continue;
@@ -560,25 +575,36 @@ int main(int argc, char** argv) {
                             if (!world_to_screen(view_mat, feet, sw, sh, fx, fy, fw)) continue;
                             if (!world_to_screen(view_mat, head, sw, sh, hx, hy, hw)) continue;
                             if (fw > 45000.0f) continue;
+                            ++w2s_ok;
 
-                            players.push_back({a, team, hp, fx, fy, hx, hy, fw});
+                            players.push_back({a, team, hp, loc, fx, fy, hx, hy, fw});
                         }
 
-                        /* Detect local player (closest centered character within 5m of TPP camera) */
                         uint64_t local_actor = 0;
+                        FVector local_pos{0, 0, 0};
+                        bool has_local = false;
                         float best_self_dist = 500.0f;
                         for (const auto& p : players) {
+                            if (p.team < 1) continue;
                             float cx = (p.hx + p.fx) * 0.5f;
                             if (p.depth_cm < best_self_dist && std::fabs(cx - sw * 0.5f) < sw * 0.16f) {
                                 best_self_dist = p.depth_cm;
                                 local_actor = p.actor;
                                 local_team = p.team;
+                                local_pos = p.pos;
+                                has_local = true;
                             }
                         }
 
                         for (const auto& p : players) {
                             if (p.actor == local_actor) continue;
-                            if (local_team > 0 && p.team == local_team) continue;
+                            if (has_local) {
+                                float dx = p.pos.x - local_pos.x;
+                                float dy = p.pos.y - local_pos.y;
+                                float dz = p.pos.z - local_pos.z;
+                                if ((dx * dx + dy * dy + dz * dz) < (120.0f * 120.0f)) continue;
+                            }
+                            if (!training_mode && local_team > 0 && p.team == local_team) continue;
 
                             float bh = std::fabs(p.fy - p.hy);
                             if (!std::isfinite(bh) || bh < 10.0f || bh > sh * 0.85f) continue;
@@ -602,6 +628,12 @@ int main(int argc, char** argv) {
                 }
             }
 
+            if ((frame % 120) == 0) {
+                std::printf("[LIVE] actors=%d | hp_ok=%d | team_ok=%d | w2s_ok=%d | drawn=%d | local_team=%d\n",
+                            total_actors, hp_ok, team_ok, w2s_ok, drawn, local_team);
+                std::fflush(stdout);
+            }
+
             if (!vm_ok || !gworld) {
                 gfx.add_rect_filled(sw * 0.5f - 60.0f, 18.0f, 120.0f, 8.0f, 1.0f, 0.15f, 0.15f, 0.9f);
             } else if (drawn == 0) {
@@ -612,6 +644,7 @@ int main(int argc, char** argv) {
         }
 
         gfx.end_frame();
+        ++frame;
 
         auto dt = std::chrono::steady_clock::now() - t0;
         constexpr auto kFrameTime = std::chrono::microseconds(16666);
