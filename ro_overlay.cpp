@@ -158,6 +158,53 @@ static std::unordered_map<std::string, uint64_t> load_offsets(const char* cfg_pa
     return map;
 }
 
+static uint64_t resolve_gworld(const MemClient& mem, uint64_t base,
+                               const std::unordered_map<std::string, uint64_t>& cfg) {
+    auto off = [&](const char* k) -> uint64_t {
+        auto it = cfg.find(k);
+        return (it != cfg.end()) ? it->second : 0ULL;
+    };
+    uint64_t ptr_off = off("GWorldPtr");
+    if (ptr_off) {
+        uint64_t tmp = 0, gw = 0;
+        if (!mem.read(base + ptr_off, tmp) || !is_valid_ptr(tmp)) return 0;
+        if (!mem.read(tmp - off("GWorldSub"), gw) || !is_valid_ptr(gw)) return 0;
+        return gw;
+    }
+    uint64_t direct = off("GWorld");
+    if (direct) {
+        uint64_t gw = 0;
+        if (mem.read(base + direct, gw) && is_valid_ptr(gw)) return gw;
+    }
+    return 0;
+}
+
+static bool resolve_vmatrix(const MemClient& mem, uint64_t base,
+                            const std::unordered_map<std::string, uint64_t>& cfg,
+                            float out[16]) {
+    auto off = [&](const char* k) -> uint64_t {
+        auto it = cfg.find(k);
+        return (it != cfg.end()) ? it->second : 0ULL;
+    };
+    uint64_t vp = off("VMatrixPtr");
+    uint64_t vadd = off("VMatrixAdd");
+    uint64_t vm = off("ViewMatrix");
+    if (vp) {
+        uint64_t v1 = 0;
+        if (!mem.read(base + vp, v1) || !is_valid_ptr(v1)) return false;
+        if (vm == 0) {
+            return mem.read_raw(v1 + vadd, out, sizeof(float) * 16);
+        }
+        uint64_t v2 = 0;
+        if (!mem.read(v1 + vadd, v2) || !is_valid_ptr(v2)) return false;
+        return mem.read_raw(v2 + vm, out, sizeof(float) * 16);
+    }
+    if (vm) {
+        return mem.read_raw(base + vm, out, sizeof(float) * 16);
+    }
+    return false;
+}
+
 static bool world_to_screen(const float m[16], const FVector& wpos,
                             float sw, float sh, float& sx, float& sy) {
     float w = wpos.x * m[3] + wpos.y * m[7] + wpos.z * m[11] + m[15];
@@ -291,13 +338,6 @@ public:
         add_line(x + w, y + h, x + w, y + h - ch, r, g, b, a);
     }
 
-    void add_diamond(float cx, float cy, float rad, float r, float g, float b, float a) {
-        add_line(cx, cy - rad, cx + rad, cy, r, g, b, a);
-        add_line(cx + rad, cy, cx, cy + rad, r, g, b, a);
-        add_line(cx, cy + rad, cx - rad, cy, r, g, b, a);
-        add_line(cx - rad, cy, cx, cy - rad, r, g, b, a);
-    }
-
     void end_frame() {
         glUseProgram(prog_);
         glUniform2f(u_screen_, static_cast<float>(width_), static_cast<float>(height_));
@@ -365,7 +405,7 @@ private:
 
 int main(int argc, char** argv) {
     bool test_mode = false;
-    bool allow_record = false;
+    bool hide_capture = false;
     int width = 2560;
     int height = 1600;
     int duration_sec = 15;
@@ -375,8 +415,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--test") == 0) {
             test_mode = true;
-        } else if (std::strcmp(argv[i], "--record") == 0) {
-            allow_record = true;
+        } else if (std::strcmp(argv[i], "--hide-capture") == 0) {
+            hide_capture = true;
         } else if (std::strcmp(argv[i], "--w") == 0 && i + 1 < argc) {
             width = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--h") == 0 && i + 1 < argc) {
@@ -393,8 +433,8 @@ int main(int argc, char** argv) {
     if (!test_mode && pid <= 0) {
         std::fprintf(stderr,
                      "Usage:\n"
-                     "  %s --test [--w 2560 --h 1600 --sec 15 --record]\n"
-                     "  %s <pid> [--cfg /data/local/tmp/offsets.cfg --w 2560 --h 1600 --record]\n",
+                     "  %s --test [--w 2560 --h 1600 --sec 15]\n"
+                     "  %s <pid> [--cfg /data/local/tmp/offsets.cfg --w 2560 --h 1600 --hide-capture]\n",
                      argv[0], argv[0]);
         return 1;
     }
@@ -402,7 +442,7 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
-    ANativeWindow* win = android::ANativeWindowCreator::Create("hw_ui_layer", width, height, allow_record);
+    ANativeWindow* win = android::ANativeWindowCreator::Create("hw_ui_layer", width, height, hide_capture);
     if (!win) {
         std::fprintf(stderr, "[!] ANativeWindowCreator::Create failed on %dx%d\n", width, height);
         return 2;
@@ -415,9 +455,6 @@ int main(int argc, char** argv) {
         android::ANativeWindowCreator::Cleanup();
         return 3;
     }
-
-    std::printf("[+] Overlay live: %dx%d | record=%d | mode=%s\n",
-                width, height, allow_record ? 1 : 0, test_mode ? "TEST" : "LIVE");
 
     int mem_fd = -1;
     uint64_t ue4_base = 0;
@@ -443,7 +480,6 @@ int main(int argc, char** argv) {
     };
 
     auto t_start = std::chrono::steady_clock::now();
-    uint64_t frame = 0;
 
     while (g_running.load()) {
         auto t0 = std::chrono::steady_clock::now();
@@ -457,35 +493,21 @@ int main(int argc, char** argv) {
         float sh = static_cast<float>(height);
 
         if (test_mode) {
-            float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(frame) * 0.08f);
             gfx.add_corner_box(40.0f, 40.0f, sw - 80.0f, sh - 80.0f, 0.0f, 1.0f, 0.75f, 0.9f);
-            gfx.add_rect_filled(sw * 0.5f - 140.0f, 24.0f, 280.0f, 10.0f, 0.1f, 0.95f, 0.4f, pulse);
-            float cx = sw * 0.5f, cy = sh * 0.5f;
-            gfx.add_line(cx - 22.0f, cy, cx - 6.0f, cy, 0.0f, 1.0f, 0.4f, 0.95f);
-            gfx.add_line(cx + 6.0f, cy, cx + 22.0f, cy, 0.0f, 1.0f, 0.4f, 0.95f);
-            gfx.add_line(cx, cy - 22.0f, cx, cy - 6.0f, 0.0f, 1.0f, 0.4f, 0.95f);
-            gfx.add_line(cx, cy + 6.0f, cx, cy + 22.0f, 0.0f, 1.0f, 0.4f, 0.95f);
-            gfx.add_diamond(cx, cy - 110.0f, 18.0f, 1.0f, 0.35f, 0.1f, 0.95f);
         } else {
             MemClient mem(mem_fd, pid);
             float view_mat[16]{};
-            uint64_t vm_ptr = 0;
-            uint64_t gworld = 0;
+            uint64_t gworld = resolve_gworld(mem, ue4_base, cfg);
             uint64_t level = 0;
+            bool vm_ok = resolve_vmatrix(mem, ue4_base, cfg, view_mat);
+            int drawn = 0;
 
-            bool vm_ok = false;
-            if (off("ViewMatrixPtr") && mem.read(ue4_base + off("ViewMatrixPtr"), vm_ptr) && is_valid_ptr(vm_ptr)) {
-                vm_ok = mem.read(vm_ptr + off("ViewMatrix"), view_mat);
-            } else if (off("ViewMatrix")) {
-                vm_ok = mem.read(ue4_base + off("ViewMatrix"), view_mat);
-            }
-
-            if (vm_ok && mem.read(ue4_base + off("GWorld"), gworld) && is_valid_ptr(gworld) &&
+            if (vm_ok && gworld &&
                 mem.read(gworld + off("PersistentLevel"), level) && is_valid_ptr(level)) {
                 struct TArrayHeader { uint64_t data; int32_t count; int32_t max; } arr{};
                 if (mem.read(level + off("Actors"), arr) && is_valid_ptr(arr.data) &&
                     arr.count > 0 && arr.count <= 4096) {
-                    int cap = (arr.count > 256) ? 256 : arr.count;
+                    int cap = (arr.count > 300) ? 300 : arr.count;
                     std::vector<uint64_t> actors(static_cast<size_t>(cap), 0);
                     if (mem.read_raw(arr.data, actors.data(), actors.size() * sizeof(uint64_t))) {
                         uint64_t off_root = off("RootComponent");
@@ -528,14 +550,22 @@ int main(int argc, char** argv) {
                             gfx.add_rect_filled(bx - 6.0f, by + bh * (1.0f - hp_frac),
                                                 3.0f, bh * hp_frac,
                                                 1.0f - hp_frac, hp_frac, 0.15f, 0.95f);
+                            ++drawn;
                         }
                     }
                 }
             }
+
+            if (!vm_ok || !gworld) {
+                gfx.add_rect_filled(sw * 0.5f - 60.0f, 18.0f, 120.0f, 8.0f, 1.0f, 0.15f, 0.15f, 0.9f);
+            } else if (drawn == 0) {
+                gfx.add_rect_filled(sw * 0.5f - 60.0f, 18.0f, 120.0f, 8.0f, 1.0f, 0.85f, 0.1f, 0.9f);
+            } else {
+                gfx.add_rect_filled(sw * 0.5f - 60.0f, 18.0f, 120.0f, 8.0f, 0.1f, 0.95f, 0.35f, 0.9f);
+            }
         }
 
         gfx.end_frame();
-        ++frame;
 
         auto dt = std::chrono::steady_clock::now() - t0;
         constexpr auto kFrameTime = std::chrono::microseconds(16666);
@@ -548,6 +578,5 @@ int main(int argc, char** argv) {
     gfx.shutdown();
     android::ANativeWindowCreator::Destroy(win);
     android::ANativeWindowCreator::Cleanup();
-    std::printf("[+] Overlay stopped cleanly.\n");
     return 0;
 }
