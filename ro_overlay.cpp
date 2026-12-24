@@ -60,8 +60,8 @@ struct Vertex2D {
 struct PlayerCandidate {
     uint64_t actor;
     int32_t team;
+    bool is_bot;
     float hp;
-    FVector pos;
     float fx, fy;
     float hx, hy;
     float depth_cm;
@@ -75,6 +75,14 @@ static void on_signal(int) {
 
 static inline bool is_valid_ptr(uint64_t p) {
     return p >= 0x100000000ULL && p < 0x0000800000000000ULL && ((p & 3ULL) == 0);
+}
+
+static inline bool is_player_team(int32_t t) {
+    return t >= 1 && t <= 100000;
+}
+
+static inline bool is_bot_team(int32_t t) {
+    return t >= 100000000 && t <= 105000000;
 }
 
 class MemClient {
@@ -558,9 +566,8 @@ int main(int argc, char** argv) {
                             if (!std::isfinite(hp) || hp < 1.5f || hp > 150.0f) continue;
                             ++hp_ok;
 
-                            bool valid_team = (team >= 1 && team <= 10000);
-                            if (training_mode && (team == -1 || team == 0)) valid_team = true;
-                            if (!valid_team) continue;
+                            bool bot = is_bot_team(team);
+                            if (!is_player_team(team) && !bot) continue;
                             ++team_ok;
 
                             FVector loc{0, 0, 0};
@@ -577,34 +584,24 @@ int main(int argc, char** argv) {
                             if (fw > 45000.0f) continue;
                             ++w2s_ok;
 
-                            players.push_back({a, team, hp, loc, fx, fy, hx, hy, fw});
+                            players.push_back({a, team, bot, hp, fx, fy, hx, hy, fw});
                         }
 
                         uint64_t local_actor = 0;
-                        FVector local_pos{0, 0, 0};
-                        bool has_local = false;
-                        float best_self_dist = 500.0f;
+                        float best_self_dist = 450.0f;
                         for (const auto& p : players) {
-                            if (p.team < 1) continue;
+                            if (p.is_bot) continue;
                             float cx = (p.hx + p.fx) * 0.5f;
-                            if (p.depth_cm < best_self_dist && std::fabs(cx - sw * 0.5f) < sw * 0.16f) {
+                            if (p.depth_cm < best_self_dist && std::fabs(cx - sw * 0.5f) < sw * 0.20f) {
                                 best_self_dist = p.depth_cm;
                                 local_actor = p.actor;
                                 local_team = p.team;
-                                local_pos = p.pos;
-                                has_local = true;
                             }
                         }
 
                         for (const auto& p : players) {
                             if (p.actor == local_actor) continue;
-                            if (has_local) {
-                                float dx = p.pos.x - local_pos.x;
-                                float dy = p.pos.y - local_pos.y;
-                                float dz = p.pos.z - local_pos.z;
-                                if ((dx * dx + dy * dy + dz * dz) < (120.0f * 120.0f)) continue;
-                            }
-                            if (!training_mode && local_team > 0 && p.team == local_team) continue;
+                            if (!training_mode && !p.is_bot && local_team > 0 && p.team == local_team) continue;
 
                             float bh = std::fabs(p.fy - p.hy);
                             if (!std::isfinite(bh) || bh < 10.0f || bh > sh * 0.85f) continue;
@@ -614,7 +611,11 @@ int main(int argc, char** argv) {
 
                             if (bx + bw < 0.0f || bx > sw || by + bh < 0.0f || by > sh) continue;
 
-                            gfx.add_corner_box(bx, by, bw, bh, 1.0f, 0.25f, 0.25f, 0.95f);
+                            if (p.is_bot) {
+                                gfx.add_corner_box(bx, by, bw, bh, 0.0f, 0.90f, 1.0f, 0.95f);
+                            } else {
+                                gfx.add_corner_box(bx, by, bw, bh, 1.0f, 0.25f, 0.25f, 0.95f);
+                            }
 
                             float hp_frac = p.hp / 100.0f;
                             if (hp_frac > 1.0f) hp_frac = 1.0f;
@@ -635,11 +636,11 @@ int main(int argc, char** argv) {
             }
 
             if (!vm_ok || !gworld) {
-                gfx.add_rect_filled(sw * 0.5f - 60.0f, 18.0f, 120.0f, 8.0f, 1.0f, 0.15f, 0.15f, 0.9f);
+                gfx.add_rect_filled(sw * 0.5f - 35.0f, 14.0f, 70.0f, 5.0f, 1.0f, 0.15f, 0.15f, 0.9f);
             } else if (drawn == 0) {
-                gfx.add_rect_filled(sw * 0.5f - 60.0f, 18.0f, 120.0f, 8.0f, 1.0f, 0.85f, 0.1f, 0.9f);
+                gfx.add_rect_filled(sw * 0.5f - 35.0f, 14.0f, 70.0f, 5.0f, 1.0f, 0.85f, 0.1f, 0.9f);
             } else {
-                gfx.add_rect_filled(sw * 0.5f - 60.0f, 18.0f, 120.0f, 8.0f, 0.1f, 0.95f, 0.35f, 0.9f);
+                gfx.add_rect_filled(sw * 0.5f - 35.0f, 14.0f, 70.0f, 5.0f, 0.1f, 0.95f, 0.35f, 0.9f);
             }
         }
 
