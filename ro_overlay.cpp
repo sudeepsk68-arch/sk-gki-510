@@ -57,6 +57,15 @@ struct Vertex2D {
     float r, g, b, a;
 };
 
+struct PlayerCandidate {
+    uint64_t actor;
+    int32_t team;
+    float hp;
+    float fx, fy;
+    float hx, hy;
+    float depth_cm;
+};
+
 static std::atomic<bool> g_running{true};
 
 static void on_signal(int) {
@@ -206,15 +215,16 @@ static bool resolve_vmatrix(const MemClient& mem, uint64_t base,
 }
 
 static bool world_to_screen(const float m[16], const FVector& wpos,
-                            float sw, float sh, float& sx, float& sy) {
+                            float sw, float sh, float& sx, float& sy, float& out_w) {
     float w = wpos.x * m[3] + wpos.y * m[7] + wpos.z * m[11] + m[15];
-    if (w < 0.01f) return false;
+    if (!std::isfinite(w) || w < 10.0f) return false;
     float x = wpos.x * m[0] + wpos.y * m[4] + wpos.z * m[8] + m[12];
     float y = wpos.x * m[1] + wpos.y * m[5] + wpos.z * m[9] + m[13];
     float inv_w = 1.0f / w;
     sx = (sw * 0.5f) * (1.0f + x * inv_w);
     sy = (sh * 0.5f) * (1.0f - y * inv_w);
-    return true;
+    out_w = w;
+    return std::isfinite(sx) && std::isfinite(sy);
 }
 
 class OverlayRenderer {
@@ -480,6 +490,9 @@ int main(int argc, char** argv) {
     };
 
     auto t_start = std::chrono::steady_clock::now();
+    int32_t local_team = -1;
+    std::vector<PlayerCandidate> players;
+    players.reserve(64);
 
     while (g_running.load()) {
         auto t0 = std::chrono::steady_clock::now();
@@ -501,13 +514,16 @@ int main(int argc, char** argv) {
             uint64_t level = 0;
             bool vm_ok = resolve_vmatrix(mem, ue4_base, cfg, view_mat);
             int drawn = 0;
+            players.clear();
 
             if (vm_ok && gworld &&
                 mem.read(gworld + off("PersistentLevel"), level) && is_valid_ptr(level)) {
                 struct TArrayHeader { uint64_t data; int32_t count; int32_t max; } arr{};
                 if (mem.read(level + off("Actors"), arr) && is_valid_ptr(arr.data) &&
                     arr.count > 0 && arr.count <= 4096) {
-                    int cap = (arr.count > 300) ? 300 : arr.count;
+                    if (arr.count < 10) local_team = -1;
+
+                    int cap = (arr.count > 512) ? 512 : arr.count;
                     std::vector<uint64_t> actors(static_cast<size_t>(cap), 0);
                     if (mem.read_raw(arr.data, actors.data(), actors.size() * sizeof(uint64_t))) {
                         uint64_t off_root = off("RootComponent");
@@ -527,26 +543,56 @@ int main(int argc, char** argv) {
                             if (off_hp) batch.push_back({a + off_hp, reinterpret_cast<uint64_t>(&hp), sizeof(hp)});
                             if (off_team) batch.push_back({a + off_team, reinterpret_cast<uint64_t>(&team), sizeof(team)});
                             if (!mem.read_batch(batch) || !is_valid_ptr(root)) continue;
-                            if (hp <= 0.0f || hp > 150.0f) continue;
 
-                            FVector feet{0, 0, 0};
-                            if (!mem.read(root + off_loc, feet)) continue;
-                            FVector head{feet.x, feet.y, feet.z + 175.0f};
+                            /* Strict player/bot filter: reject NaN, subnormal 0.0, 1.0 props, invalid TeamID */
+                            if (!std::isfinite(hp) || hp < 1.5f || hp > 150.0f) continue;
+                            if (team < 1 || team > 10000) continue;
 
-                            float fx = 0, fy = 0, hx = 0, hy = 0;
-                            if (!world_to_screen(view_mat, feet, sw, sh, fx, fy)) continue;
-                            if (!world_to_screen(view_mat, head, sw, sh, hx, hy)) continue;
+                            FVector loc{0, 0, 0};
+                            if (!mem.read(root + off_loc, loc)) continue;
+                            if (!std::isfinite(loc.x) || !std::isfinite(loc.y) || !std::isfinite(loc.z)) continue;
+                            if (std::fabs(loc.x) < 1.0f && std::fabs(loc.y) < 1.0f) continue;
 
-                            float bh = std::fabs(fy - hy);
-                            if (bh < 8.0f || bh > sh * 0.9f) continue;
+                            FVector feet{loc.x, loc.y, loc.z - 88.0f};
+                            FVector head{loc.x, loc.y, loc.z + 88.0f};
+
+                            float fx = 0, fy = 0, hx = 0, hy = 0, fw = 0, hw = 0;
+                            if (!world_to_screen(view_mat, feet, sw, sh, fx, fy, fw)) continue;
+                            if (!world_to_screen(view_mat, head, sw, sh, hx, hy, hw)) continue;
+                            if (fw > 45000.0f) continue;
+
+                            players.push_back({a, team, hp, fx, fy, hx, hy, fw});
+                        }
+
+                        /* Detect local player (closest centered character within 5m of TPP camera) */
+                        uint64_t local_actor = 0;
+                        float best_self_dist = 500.0f;
+                        for (const auto& p : players) {
+                            float cx = (p.hx + p.fx) * 0.5f;
+                            if (p.depth_cm < best_self_dist && std::fabs(cx - sw * 0.5f) < sw * 0.16f) {
+                                best_self_dist = p.depth_cm;
+                                local_actor = p.actor;
+                                local_team = p.team;
+                            }
+                        }
+
+                        for (const auto& p : players) {
+                            if (p.actor == local_actor) continue;
+                            if (local_team > 0 && p.team == local_team) continue;
+
+                            float bh = std::fabs(p.fy - p.hy);
+                            if (!std::isfinite(bh) || bh < 10.0f || bh > sh * 0.85f) continue;
                             float bw = bh * 0.48f;
-                            float bx = hx - bw * 0.5f;
-                            float by = hy;
+                            float bx = p.hx - bw * 0.5f;
+                            float by = (p.hy < p.fy) ? p.hy : p.fy;
+
+                            if (bx + bw < 0.0f || bx > sw || by + bh < 0.0f || by > sh) continue;
 
                             gfx.add_corner_box(bx, by, bw, bh, 1.0f, 0.25f, 0.25f, 0.95f);
 
-                            float hp_frac = hp / 100.0f;
+                            float hp_frac = p.hp / 100.0f;
                             if (hp_frac > 1.0f) hp_frac = 1.0f;
+                            if (hp_frac < 0.0f) hp_frac = 0.0f;
                             gfx.add_rect_filled(bx - 6.0f, by + bh * (1.0f - hp_frac),
                                                 3.0f, bh * hp_frac,
                                                 1.0f - hp_frac, hp_frac, 0.15f, 0.95f);
