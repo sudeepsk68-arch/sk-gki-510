@@ -4,7 +4,8 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'driver/**'
+      - 'Makefile'
+      - 'ro_driver.c'
       - '.github/workflows/build_ko.yml'
 
 jobs:
@@ -18,11 +19,11 @@ jobs:
         run: |
           docker run --rm \
             -v "$PWD:/workspace" \
-            -w /workspace/driver \
+            -w /workspace \
             ghcr.io/ylarod/ddk-min:android12-5.10-20260828 \
             bash -lc '
               set -e
-              ls -la /workspace/driver
+              ls -la /workspace
               KDIR="${KDIR:-/opt/ddk/kdir/android12-5.10}"
               if [ ! -d "$KDIR" ]; then
                 KDIR="$(dirname "$(find /opt -maxdepth 4 -name Module.symvers 2>/dev/null | head -n 1)")"
@@ -31,16 +32,16 @@ jobs:
               TARGET_REL="5.10.246-android12-9-00012-g730d06ec05ff-ab15159037"
               printf "#define UTS_RELEASE \"%s\"\n" "$TARGET_REL" > "$KDIR/include/generated/utsrelease.h"
               printf "%s\n" "$TARGET_REL" > "$KDIR/include/config/kernel.release"
-              make -C "$KDIR" M=/workspace/driver ARCH=arm64 LLVM=1 modules -j"$(nproc)"
+              make -C "$KDIR" M=/workspace ARCH=arm64 LLVM=1 KBUILD_MODPOST_WARN=1 modules -j"$(nproc)"
               if command -v llvm-strip >/dev/null 2>&1; then
-                llvm-strip --strip-debug /workspace/driver/ro_driver.ko
+                llvm-strip --strip-debug /workspace/ro_driver.ko
               fi
-              ls -la /workspace/driver/ro_driver.ko
-              strings /workspace/driver/ro_driver.ko | grep vermagic || true
+              ls -la /workspace/ro_driver.ko
+              strings /workspace/ro_driver.ko | grep vermagic || true
             '
 
       - name: Upload ro_driver.ko
         uses: actions/upload-artifact@v4
         with:
           name: ro_driver-arm64
-          path: driver/ro_driver.ko
+          path: ro_driver.ko
