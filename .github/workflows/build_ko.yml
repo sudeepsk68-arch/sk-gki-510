@@ -1,4 +1,4 @@
-name: Build GKI 5.10.246 Driver
+name: Build GKI 5.10.246 Stack
 
 on:
   workflow_dispatch:
@@ -6,6 +6,7 @@ on:
     paths:
       - 'Makefile'
       - 'ro_driver.c'
+      - 'ro_probe.cpp'
       - '.github/workflows/build_ko.yml'
 
 jobs:
@@ -23,12 +24,10 @@ jobs:
             ghcr.io/ylarod/ddk-min:android12-5.10-20260828 \
             bash -lc '
               set -e
-              ls -la /workspace
               KDIR="${KDIR:-/opt/ddk/kdir/android12-5.10}"
               if [ ! -d "$KDIR" ]; then
                 KDIR="$(dirname "$(find /opt -maxdepth 4 -name Module.symvers 2>/dev/null | head -n 1)")"
               fi
-              echo "Using KDIR=$KDIR"
               TARGET_REL="5.10.246-android12-9-00012-g730d06ec05ff-ab15159037"
               printf "#define UTS_RELEASE \"%s\"\n" "$TARGET_REL" > "$KDIR/include/generated/utsrelease.h"
               printf "%s\n" "$TARGET_REL" > "$KDIR/include/config/kernel.release"
@@ -37,11 +36,28 @@ jobs:
                 llvm-strip --strip-debug /workspace/ro_driver.ko
               fi
               ls -la /workspace/ro_driver.ko
-              strings /workspace/ro_driver.ko | grep vermagic || true
             '
+
+      - name: Build ro_probe (ARM64 Android NDK)
+        run: |
+          NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}"
+          TOOLBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$TOOLBIN/clang++" \
+            --target=aarch64-linux-android29 \
+            -O2 -Wall -Wextra -static-libstdc++ \
+            ro_probe.cpp -o ro_probe
+          "$TOOLBIN/llvm-strip" ro_probe
+          file ro_probe
+          ls -la ro_probe
 
       - name: Upload ro_driver.ko
         uses: actions/upload-artifact@v4
         with:
           name: ro_driver-arm64
           path: ro_driver.ko
+
+      - name: Upload ro_probe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ro_probe-arm64
+          path: ro_probe
