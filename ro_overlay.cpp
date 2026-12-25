@@ -110,7 +110,6 @@ public:
         return read_raw(addr, &out, sizeof(T));
     }
 
-    /* Batched multi-vector read: up to MAX_IOV_BATCH items per syscall */
     void read_batch(const std::vector<BatchItem>& items) const {
         if (items.empty() || pid_ <= 0) return;
 
@@ -521,7 +520,7 @@ int main(int argc, char** argv) {
     int height = 1600;
     int duration_sec = 15;
     pid_t pid = 0;
-    const char* cfg_path = "/data/local/tmp/offsets.cfg";
+    const char* cfg_path = "/data/local/tmp/panel.cfg";
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--test") == 0) {
@@ -545,7 +544,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "Usage:\n"
                      "  %s --test [--w 2560 --h 1600 --sec 15]\n"
-                     "  %s <pid> [--cfg /data/local/tmp/offsets.cfg --w 2560 --h 1600 --debug]\n",
+                     "  %s <pid> [--cfg /data/local/tmp/panel.cfg --w 2560 --h 1600 --debug]\n",
                      argv[0], argv[0]);
         return 1;
     }
@@ -554,7 +553,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
 
     /* Plain SurfaceFlinger overlay: skipScreenshot=false (no mirror/capture path) */
-    ANativeWindow* win = android::ANativeWindowCreator::Create("hw_ui_layer", width, height, false);
+    ANativeWindow* win = android::ANativeWindowCreator::Create("sk_disp_srv", width, height, false);
     if (!win) return 2;
 
     OverlayRenderer gfx;
