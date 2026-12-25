@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -496,7 +497,7 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
-    /* Plain SurfaceFlinger overlay: skipScreenshot=false so no mirror/capture path is triggered */
+    /* Plain SurfaceFlinger overlay: skipScreenshot=false (no mirror/capture path) */
     ANativeWindow* win = android::ANativeWindowCreator::Create("hw_ui_layer", width, height, false);
     if (!win) return 2;
 
