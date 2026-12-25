@@ -1,9 +1,11 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <android/native_window.h>
+#include <sys/uio.h>
 
 #include "ANativeWindowCreator.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -13,40 +15,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <string>
-#include <sys/ioctl.h>
-#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
-#define DEV_PATH "/dev/hw_mm_ctl"
 #define MAX_SINGLE_READ 65536U
-#define MAX_BATCH_ITEMS 64U
-
-struct ro_copy_req {
-    int32_t pid;
-    uint32_t _pad;
-    uint64_t addr;
-    uint64_t buf;
-    uint64_t size;
-};
-
-struct ro_batch_item {
-    uint64_t addr;
-    uint64_t buf;
-    uint64_t size;
-};
-
-struct ro_batch_req {
-    int32_t pid;
-    uint32_t count;
-    uint64_t items;
-};
-
-#define IOCTL_READ_MEM       _IOWR('S', 0x44, struct ro_copy_req)
-#define IOCTL_READ_MEM_BATCH _IOWR('S', 0x45, struct ro_batch_req)
 
 struct FVector {
     float x, y, z;
@@ -62,8 +36,11 @@ struct PlayerCandidate {
     int32_t team;
     bool is_bot;
     float hp;
+    FVector pos;
+    bool on_screen;
     float fx, fy;
     float hx, hy;
+    float clip_x, clip_y, clip_w;
     float depth_cm;
 };
 
@@ -85,24 +62,29 @@ static inline bool is_bot_team(int32_t t) {
     return t >= 100000000 && t <= 105000000;
 }
 
-class MemClient {
+class ProcMemClient {
 public:
-    MemClient(int fd, pid_t pid) : fd_(fd), pid_(pid) {}
+    explicit ProcMemClient(pid_t pid) : pid_(pid) {}
 
     bool read_raw(uint64_t addr, void* out, size_t size) const {
-        if (!out || size == 0) return false;
+        if (!out || size == 0 || pid_ <= 0) return false;
         auto* dst = static_cast<uint8_t*>(out);
         size_t done = 0;
+
         while (done < size) {
             size_t chunk = size - done;
             if (chunk > MAX_SINGLE_READ) chunk = MAX_SINGLE_READ;
-            ro_copy_req req{};
-            req.pid = pid_;
-            req.addr = addr + done;
-            req.buf = reinterpret_cast<uint64_t>(dst + done);
-            req.size = chunk;
-            if (ioctl(fd_, IOCTL_READ_MEM, &req) != 0) return false;
-            done += chunk;
+
+            struct iovec local_iov{};
+            struct iovec remote_iov{};
+            local_iov.iov_base = dst + done;
+            local_iov.iov_len = chunk;
+            remote_iov.iov_base = reinterpret_cast<void*>(static_cast<uintptr_t>(addr + done));
+            remote_iov.iov_len = chunk;
+
+            ssize_t n = process_vm_readv(pid_, &local_iov, 1, &remote_iov, 1, 0);
+            if (n <= 0) return false;
+            done += static_cast<size_t>(n);
         }
         return true;
     }
@@ -112,23 +94,7 @@ public:
         return read_raw(addr, &out, sizeof(T));
     }
 
-    bool read_batch(const std::vector<ro_batch_item>& items) const {
-        size_t idx = 0;
-        while (idx < items.size()) {
-            size_t n = items.size() - idx;
-            if (n > MAX_BATCH_ITEMS) n = MAX_BATCH_ITEMS;
-            ro_batch_req breq{};
-            breq.pid = pid_;
-            breq.count = static_cast<uint32_t>(n);
-            breq.items = reinterpret_cast<uint64_t>(items.data() + idx);
-            if (ioctl(fd_, IOCTL_READ_MEM_BATCH, &breq) != 0) return false;
-            idx += n;
-        }
-        return true;
-    }
-
 private:
-    int fd_;
     pid_t pid_;
 };
 
@@ -176,7 +142,7 @@ static std::unordered_map<std::string, uint64_t> load_offsets(const char* cfg_pa
     return map;
 }
 
-static uint64_t resolve_gworld(const MemClient& mem, uint64_t base,
+static uint64_t resolve_gworld(const ProcMemClient& mem, uint64_t base,
                                const std::unordered_map<std::string, uint64_t>& cfg) {
     auto off = [&](const char* k) -> uint64_t {
         auto it = cfg.find(k);
@@ -197,7 +163,7 @@ static uint64_t resolve_gworld(const MemClient& mem, uint64_t base,
     return 0;
 }
 
-static bool resolve_vmatrix(const MemClient& mem, uint64_t base,
+static bool resolve_vmatrix(const ProcMemClient& mem, uint64_t base,
                             const std::unordered_map<std::string, uint64_t>& cfg,
                             float out[16]) {
     auto off = [&](const char* k) -> uint64_t {
@@ -223,12 +189,18 @@ static bool resolve_vmatrix(const MemClient& mem, uint64_t base,
     return false;
 }
 
+static void project_clip(const float m[16], const FVector& wpos,
+                         float& cx, float& cy, float& cw) {
+    cx = wpos.x * m[0] + wpos.y * m[4] + wpos.z * m[8] + m[12];
+    cy = wpos.x * m[1] + wpos.y * m[5] + wpos.z * m[9] + m[13];
+    cw = wpos.x * m[3] + wpos.y * m[7] + wpos.z * m[11] + m[15];
+}
+
 static bool world_to_screen(const float m[16], const FVector& wpos,
                             float sw, float sh, float& sx, float& sy, float& out_w) {
-    float w = wpos.x * m[3] + wpos.y * m[7] + wpos.z * m[11] + m[15];
+    float x = 0, y = 0, w = 0;
+    project_clip(m, wpos, x, y, w);
     if (!std::isfinite(w) || w < 10.0f) return false;
-    float x = wpos.x * m[0] + wpos.y * m[4] + wpos.z * m[8] + m[12];
-    float y = wpos.x * m[1] + wpos.y * m[5] + wpos.z * m[9] + m[13];
     float inv_w = 1.0f / w;
     sx = (sw * 0.5f) * (1.0f + x * inv_w);
     sy = (sh * 0.5f) * (1.0f - y * inv_w);
@@ -344,9 +316,16 @@ public:
         tris_.push_back(v0); tris_.push_back(v2); tris_.push_back(v3);
     }
 
+    void add_tri_filled(float x1, float y1, float x2, float y2, float x3, float y3,
+                        float r, float g, float b, float a) {
+        tris_.push_back({x1, y1, r, g, b, a});
+        tris_.push_back({x2, y2, r, g, b, a});
+        tris_.push_back({x3, y3, r, g, b, a});
+    }
+
     void add_corner_box(float x, float y, float w, float h, float r, float g, float b, float a) {
-        float cw = w * 0.28f;
-        float ch = h * 0.22f;
+        float cw = w * 0.26f;
+        float ch = h * 0.20f;
         add_line(x, y, x + cw, y, r, g, b, a);
         add_line(x, y, x, y + ch, r, g, b, a);
         add_line(x + w, y, x + w - cw, y, r, g, b, a);
@@ -355,6 +334,62 @@ public:
         add_line(x, y + h, x, y + h - ch, r, g, b, a);
         add_line(x + w, y + h, x + w - cw, y + h, r, g, b, a);
         add_line(x + w, y + h, x + w, y + h - ch, r, g, b, a);
+    }
+
+    void add_digit(int d, float x, float y, float w, float h, float r, float g, float b, float a) {
+        static const uint8_t kSeg[10] = {
+            0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+        };
+        if (d < 0 || d > 9) return;
+        uint8_t m = kSeg[d];
+        float hm = y + h * 0.5f;
+        if (m & 0x01) add_line(x, y, x + w, y, r, g, b, a);
+        if (m & 0x02) add_line(x + w, y, x + w, hm, r, g, b, a);
+        if (m & 0x04) add_line(x + w, hm, x + w, y + h, r, g, b, a);
+        if (m & 0x08) add_line(x, y + h, x + w, y + h, r, g, b, a);
+        if (m & 0x10) add_line(x, hm, x, y + h, r, g, b, a);
+        if (m & 0x20) add_line(x, y, x, hm, r, g, b, a);
+        if (m & 0x40) add_line(x, hm, x + w, hm, r, g, b, a);
+    }
+
+    void add_number_centered(int val, bool suffix_m, float cx, float y, float scale,
+                             float r, float g, float b, float a) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%d", val < 0 ? 0 : val);
+        int len = static_cast<int>(std::strlen(buf));
+        float dw = 8.0f * scale;
+        float dh = 13.0f * scale;
+        float gap = 4.0f * scale;
+        float mw = suffix_m ? (10.0f * scale) : 0.0f;
+        float total_w = len * dw + (len - 1) * gap + (suffix_m ? (gap + mw) : 0.0f);
+        float x = cx - total_w * 0.5f;
+
+        for (int i = 0; i < len; ++i) {
+            add_digit(buf[i] - '0', x, y, dw, dh, r, g, b, a);
+            x += dw + gap;
+        }
+        if (suffix_m) {
+            float ty = y + dh * 0.38f;
+            add_line(x, ty, x, y + dh, r, g, b, a);
+            add_line(x + mw * 0.5f, ty, x + mw * 0.5f, y + dh, r, g, b, a);
+            add_line(x + mw, ty, x + mw, y + dh, r, g, b, a);
+            add_line(x, ty, x + mw, ty, r, g, b, a);
+        }
+    }
+
+    void add_edge_arrow(float cx, float cy, float dx, float dy, float radius, float sz,
+                        float r, float g, float b, float a) {
+        float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 1e-4f) { dx = 0.0f; dy = 1.0f; }
+        else { dx /= len; dy /= len; }
+
+        float tx = cx + dx * radius;
+        float ty = cy + dy * radius;
+        float bx = tx - dx * sz;
+        float by = ty - dy * sz;
+        float px = -dy * (sz * 0.62f);
+        float py = dx * (sz * 0.62f);
+        add_tri_filled(tx, ty, bx + px, by + py, bx - px, by - py, r, g, b, a);
     }
 
     void end_frame() {
@@ -371,7 +406,7 @@ public:
         }
 
         if (!lines_.empty()) {
-            glLineWidth(2.5f);
+            glLineWidth(2.2f);
             glBufferData(GL_ARRAY_BUFFER,
                          static_cast<GLsizeiptr>(lines_.size() * sizeof(Vertex2D)),
                          lines_.data(), GL_STREAM_DRAW);
@@ -424,8 +459,7 @@ private:
 
 int main(int argc, char** argv) {
     bool test_mode = false;
-    bool training_mode = false;
-    bool hide_capture = false;
+    bool debug_log = false;
     int width = 2560;
     int height = 1600;
     int duration_sec = 15;
@@ -435,10 +469,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--test") == 0) {
             test_mode = true;
-        } else if (std::strcmp(argv[i], "--training") == 0) {
-            training_mode = true;
-        } else if (std::strcmp(argv[i], "--hide-capture") == 0) {
-            hide_capture = true;
+        } else if (std::strcmp(argv[i], "--debug") == 0) {
+            debug_log = true;
         } else if (std::strcmp(argv[i], "--w") == 0 && i + 1 < argc) {
             width = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--h") == 0 && i + 1 < argc) {
@@ -456,7 +488,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "Usage:\n"
                      "  %s --test [--w 2560 --h 1600 --sec 15]\n"
-                     "  %s <pid> [--cfg /data/local/tmp/offsets.cfg --w 2560 --h 1600 --training --hide-capture]\n",
+                     "  %s <pid> [--cfg /data/local/tmp/offsets.cfg --w 2560 --h 1600 --debug]\n",
                      argv[0], argv[0]);
         return 1;
     }
@@ -464,31 +496,23 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
-    ANativeWindow* win = android::ANativeWindowCreator::Create("hw_ui_layer", width, height, hide_capture);
-    if (!win) {
-        std::fprintf(stderr, "[!] ANativeWindowCreator::Create failed on %dx%d\n", width, height);
-        return 2;
-    }
+    /* Plain SurfaceFlinger overlay: skipScreenshot=false so no mirror/capture path is triggered */
+    ANativeWindow* win = android::ANativeWindowCreator::Create("hw_ui_layer", width, height, false);
+    if (!win) return 2;
 
     OverlayRenderer gfx;
     if (!gfx.init(win, width, height)) {
-        std::fprintf(stderr, "[!] EGL/GLES3 init failed\n");
         android::ANativeWindowCreator::Destroy(win);
         android::ANativeWindowCreator::Cleanup();
         return 3;
     }
 
-    int mem_fd = -1;
     uint64_t ue4_base = 0;
     std::unordered_map<std::string, uint64_t> cfg;
     if (!test_mode) {
         ue4_base = find_module_base(pid, "libUE4.so");
         cfg = load_offsets(cfg_path);
-        mem_fd = open(DEV_PATH, O_RDWR);
-        if (!ue4_base || cfg.empty() || mem_fd < 0) {
-            std::fprintf(stderr, "[!] Init failed (ue4=0x%llx cfg=%zu fd=%d)\n",
-                         static_cast<unsigned long long>(ue4_base), cfg.size(), mem_fd);
-            if (mem_fd >= 0) close(mem_fd);
+        if (!ue4_base || cfg.empty()) {
             gfx.shutdown();
             android::ANativeWindowCreator::Destroy(win);
             android::ANativeWindowCreator::Cleanup();
@@ -506,6 +530,7 @@ int main(int argc, char** argv) {
     uint64_t frame = 0;
     std::vector<PlayerCandidate> players;
     players.reserve(64);
+    ProcMemClient mem(pid);
 
     while (g_running.load()) {
         auto t0 = std::chrono::steady_clock::now();
@@ -520,18 +545,15 @@ int main(int argc, char** argv) {
 
         if (test_mode) {
             gfx.add_corner_box(40.0f, 40.0f, sw - 80.0f, sh - 80.0f, 0.0f, 1.0f, 0.75f, 0.9f);
+            gfx.add_number_centered(42, true, sw * 0.5f, sh * 0.5f + 40.0f, 1.4f, 1.0f, 1.0f, 1.0f, 0.95f);
         } else {
-            MemClient mem(mem_fd, pid);
             float view_mat[16]{};
             uint64_t gworld = resolve_gworld(mem, ue4_base, cfg);
             uint64_t level = 0;
             bool vm_ok = resolve_vmatrix(mem, ue4_base, cfg, view_mat);
 
-            int total_actors = 0;
-            int hp_ok = 0;
-            int team_ok = 0;
-            int w2s_ok = 0;
-            int drawn = 0;
+            int nearby_enemies = 0;
+            float closest_m = 999.0f;
             players.clear();
 
             if (vm_ok && gworld &&
@@ -539,8 +561,7 @@ int main(int argc, char** argv) {
                 struct TArrayHeader { uint64_t data; int32_t count; int32_t max; } arr{};
                 if (mem.read(level + off("Actors"), arr) && is_valid_ptr(arr.data) &&
                     arr.count > 0 && arr.count <= 4096) {
-                    total_actors = arr.count;
-                    if (arr.count < 10) local_team = -1;
+                    if (arr.count < 60) local_team = -1;
 
                     int cap = (arr.count > 1024) ? 1024 : arr.count;
                     std::vector<uint64_t> actors(static_cast<size_t>(cap), 0);
@@ -557,18 +578,15 @@ int main(int argc, char** argv) {
                             uint64_t root = 0;
                             float hp = 0.0f;
                             int32_t team = -999;
-                            std::vector<ro_batch_item> batch;
-                            batch.push_back({a + off_root, reinterpret_cast<uint64_t>(&root), sizeof(root)});
-                            if (off_hp) batch.push_back({a + off_hp, reinterpret_cast<uint64_t>(&hp), sizeof(hp)});
-                            if (off_team) batch.push_back({a + off_team, reinterpret_cast<uint64_t>(&team), sizeof(team)});
-                            if (!mem.read_batch(batch) || !is_valid_ptr(root)) continue;
+
+                            if (!mem.read(a + off_root, root) || !is_valid_ptr(root)) continue;
+                            if (off_hp && !mem.read(a + off_hp, hp)) continue;
+                            if (off_team && !mem.read(a + off_team, team)) continue;
 
                             if (!std::isfinite(hp) || hp < 1.5f || hp > 150.0f) continue;
-                            ++hp_ok;
 
                             bool bot = is_bot_team(team);
                             if (!is_player_team(team) && !bot) continue;
-                            ++team_ok;
 
                             FVector loc{0, 0, 0};
                             if (!mem.read(root + off_loc, loc)) continue;
@@ -578,69 +596,123 @@ int main(int argc, char** argv) {
                             FVector feet{loc.x, loc.y, loc.z - 88.0f};
                             FVector head{loc.x, loc.y, loc.z + 88.0f};
 
-                            float fx = 0, fy = 0, hx = 0, hy = 0, fw = 0, hw = 0;
-                            if (!world_to_screen(view_mat, feet, sw, sh, fx, fy, fw)) continue;
-                            if (!world_to_screen(view_mat, head, sw, sh, hx, hy, hw)) continue;
-                            if (fw > 45000.0f) continue;
-                            ++w2s_ok;
+                            float cx = 0, cy = 0, cw = 0;
+                            project_clip(view_mat, loc, cx, cy, cw);
 
-                            players.push_back({a, team, bot, hp, fx, fy, hx, hy, fw});
+                            float fx = 0, fy = 0, hx = 0, hy = 0, fw = 0, hw = 0;
+                            bool on_scr = world_to_screen(view_mat, feet, sw, sh, fx, fy, fw) &&
+                                          world_to_screen(view_mat, head, sw, sh, hx, hy, hw);
+
+                            players.push_back({a, team, bot, hp, loc, on_scr, fx, fy, hx, hy, cx, cy, cw, fw});
                         }
 
                         uint64_t local_actor = 0;
-                        float best_self_dist = 450.0f;
+                        FVector local_pos{0, 0, 0};
+                        bool has_local = false;
+                        float best_self_dist = 480.0f;
                         for (const auto& p : players) {
-                            if (p.is_bot) continue;
-                            float cx = (p.hx + p.fx) * 0.5f;
-                            if (p.depth_cm < best_self_dist && std::fabs(cx - sw * 0.5f) < sw * 0.20f) {
+                            if (p.is_bot || !p.on_screen) continue;
+                            float mid_x = (p.hx + p.fx) * 0.5f;
+                            if (p.depth_cm < best_self_dist && std::fabs(mid_x - sw * 0.5f) < sw * 0.22f) {
                                 best_self_dist = p.depth_cm;
                                 local_actor = p.actor;
                                 local_team = p.team;
+                                local_pos = p.pos;
+                                has_local = true;
                             }
                         }
 
                         for (const auto& p : players) {
                             if (p.actor == local_actor) continue;
-                            if (!training_mode && !p.is_bot && local_team > 0 && p.team == local_team) continue;
+                            if (!p.is_bot && local_team > 0 && p.team == local_team) continue;
 
-                            float bh = std::fabs(p.fy - p.hy);
-                            if (!std::isfinite(bh) || bh < 10.0f || bh > sh * 0.85f) continue;
-                            float bw = bh * 0.48f;
-                            float bx = p.hx - bw * 0.5f;
-                            float by = (p.hy < p.fy) ? p.hy : p.fy;
+                            float dist_m = p.on_screen ? (p.depth_cm * 0.01f) : 999.0f;
+                            if (has_local) {
+                                float dx = p.pos.x - local_pos.x;
+                                float dy = p.pos.y - local_pos.y;
+                                float dz = p.pos.z - local_pos.z;
+                                dist_m = std::sqrt(dx * dx + dy * dy + dz * dz) * 0.01f;
+                            }
+                            if (dist_m < 1.2f || dist_m > 380.0f) continue;
 
-                            if (bx + bw < 0.0f || bx > sw || by + bh < 0.0f || by > sh) continue;
-
-                            if (p.is_bot) {
-                                gfx.add_corner_box(bx, by, bw, bh, 0.0f, 0.90f, 1.0f, 0.95f);
-                            } else {
-                                gfx.add_corner_box(bx, by, bw, bh, 1.0f, 0.25f, 0.25f, 0.95f);
+                            if (dist_m <= 250.0f) {
+                                ++nearby_enemies;
+                                if (dist_m < closest_m) closest_m = dist_m;
                             }
 
-                            float hp_frac = p.hp / 100.0f;
-                            if (hp_frac > 1.0f) hp_frac = 1.0f;
-                            if (hp_frac < 0.0f) hp_frac = 0.0f;
-                            gfx.add_rect_filled(bx - 6.0f, by + bh * (1.0f - hp_frac),
-                                                3.0f, bh * hp_frac,
-                                                1.0f - hp_frac, hp_frac, 0.15f, 0.95f);
-                            ++drawn;
+                            bool in_view = false;
+                            if (p.on_screen) {
+                                float bh = std::fabs(p.fy - p.hy);
+                                float bw = bh * 0.48f;
+                                float bx = p.hx - bw * 0.5f;
+                                float by = (p.hy < p.fy) ? p.hy : p.fy;
+
+                                if (std::isfinite(bh) && bh >= 8.0f && bh <= sh * 0.85f &&
+                                    bx + bw >= 0.0f && bx <= sw && by + bh >= 0.0f && by <= sh) {
+                                    in_view = true;
+
+                                    float cr = 1.0f, cg = 0.22f, cb = 0.22f, ca = 0.92f;
+                                    if (p.is_bot) {
+                                        cr = 0.0f; cg = 0.90f; cb = 1.0f; ca = 0.85f;
+                                    } else if (dist_m > 120.0f) {
+                                        cr = 1.0f; cg = 0.90f; cb = 0.35f; ca = 0.65f;
+                                    } else if (dist_m > 35.0f) {
+                                        cr = 1.0f; cg = 0.58f; cb = 0.15f; ca = 0.85f;
+                                    }
+
+                                    gfx.add_corner_box(bx, by, bw, bh, cr, cg, cb, ca);
+
+                                    if (!p.is_bot && dist_m <= 35.0f) {
+                                        gfx.add_line(sw * 0.5f, 54.0f, p.hx, by, 1.0f, 0.25f, 0.25f, 0.45f);
+                                    }
+
+                                    float hp_frac = std::clamp(p.hp / 100.0f, 0.0f, 1.0f);
+                                    gfx.add_rect_filled(bx - 6.0f, by, 3.0f, bh, 0.0f, 0.0f, 0.0f, 0.40f);
+                                    gfx.add_rect_filled(bx - 6.0f, by + bh * (1.0f - hp_frac),
+                                                        3.0f, bh * hp_frac,
+                                                        1.0f - hp_frac, hp_frac, 0.15f, 0.92f);
+
+                                    if (dist_m <= 250.0f) {
+                                        float txt_scale = (dist_m < 60.0f) ? 1.05f : 0.85f;
+                                        gfx.add_number_centered(static_cast<int>(dist_m + 0.5f), true,
+                                                                bx + bw * 0.5f, by + bh + 6.0f,
+                                                                txt_scale, 1.0f, 1.0f, 1.0f, 0.88f);
+                                    }
+                                }
+                            }
+
+                            if (!in_view && dist_m <= 40.0f && std::isfinite(p.clip_x) && std::isfinite(p.clip_y)) {
+                                float adx = p.clip_x;
+                                float ady = -p.clip_y;
+                                if (p.clip_w <= 0.0f && ady < 0.0f) ady = -ady;
+                                float ar = p.is_bot ? 0.0f : 1.0f;
+                                float ag = p.is_bot ? 0.90f : 0.20f;
+                                float ab = p.is_bot ? 1.0f : 0.20f;
+                                gfx.add_edge_arrow(sw * 0.5f, sh * 0.5f, adx, ady, 230.0f, 22.0f, ar, ag, ab, 0.85f);
+                            }
                         }
                     }
                 }
             }
 
-            if ((frame % 120) == 0) {
-                std::printf("[LIVE] actors=%d | hp_ok=%d | team_ok=%d | w2s_ok=%d | drawn=%d | local_team=%d\n",
-                            total_actors, hp_ok, team_ok, w2s_ok, drawn, local_team);
-                std::fflush(stdout);
+            if (nearby_enemies > 0) {
+                float pw = 68.0f;
+                float ph = 30.0f;
+                float px = sw * 0.5f - pw * 0.5f;
+                float py = 18.0f;
+                float pr = 1.0f, pg = 1.0f, pb = 1.0f;
+                if (closest_m <= 35.0f) { pr = 1.0f; pg = 0.25f; pb = 0.25f; }
+                else if (closest_m <= 100.0f) { pr = 1.0f; pg = 0.70f; pb = 0.20f; }
+
+                gfx.add_rect_filled(px, py, pw, ph, 0.05f, 0.05f, 0.08f, 0.55f);
+                gfx.add_line(px, py + ph, px + pw, py + ph, pr, pg, pb, 0.90f);
+                gfx.add_number_centered(nearby_enemies, false, sw * 0.5f, py + 7.0f, 1.15f, pr, pg, pb, 0.95f);
             }
 
-            if (!vm_ok || !gworld) {
-                gfx.add_rect_filled(sw * 0.5f - 35.0f, 14.0f, 70.0f, 5.0f, 1.0f, 0.15f, 0.15f, 0.9f);
-            } else if (drawn == 0) {
-                gfx.add_rect_filled(sw * 0.5f - 35.0f, 14.0f, 70.0f, 5.0f, 1.0f, 0.85f, 0.1f, 0.9f);
-            } else {
-                gfx.add_rect_filled(sw * 0.5f - 35.0f, 14.0f, 70.0f, 5.0f, 0.1f, 0.95f, 0.35f, 0.9f);
+            if (debug_log && (frame % 120) == 0) {
+                std::printf("[SMART] nearby=%d | closest=%.1fm | local_team=%d\n",
+                            nearby_enemies, closest_m, local_team);
+                std::fflush(stdout);
             }
         }
 
@@ -654,7 +726,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (mem_fd >= 0) close(mem_fd);
     gfx.shutdown();
     android::ANativeWindowCreator::Destroy(win);
     android::ANativeWindowCreator::Cleanup();
