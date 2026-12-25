@@ -22,6 +22,7 @@
 #include <vector>
 
 #define MAX_SINGLE_READ 65536U
+#define MAX_IOV_BATCH   96U
 
 struct FVector {
     float x, y, z;
@@ -30,6 +31,20 @@ struct FVector {
 struct Vertex2D {
     float x, y;
     float r, g, b, a;
+};
+
+struct BatchItem {
+    uint64_t addr;
+    void* dst;
+    size_t size;
+};
+
+struct ActorMeta {
+    uint64_t actor;
+    uint64_t root;
+    float hp;
+    int32_t team;
+    bool is_bot;
 };
 
 struct PlayerCandidate {
@@ -93,6 +108,47 @@ public:
     template <typename T>
     bool read(uint64_t addr, T& out) const {
         return read_raw(addr, &out, sizeof(T));
+    }
+
+    /* Batched multi-vector read: up to MAX_IOV_BATCH items per syscall */
+    void read_batch(const std::vector<BatchItem>& items) const {
+        if (items.empty() || pid_ <= 0) return;
+
+        struct iovec local_iov[MAX_IOV_BATCH];
+        struct iovec remote_iov[MAX_IOV_BATCH];
+
+        size_t idx = 0;
+        while (idx < items.size()) {
+            size_t count = items.size() - idx;
+            if (count > MAX_IOV_BATCH) count = MAX_IOV_BATCH;
+
+            size_t expected = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& it = items[idx + i];
+                local_iov[i].iov_base = it.dst;
+                local_iov[i].iov_len = it.size;
+                remote_iov[i].iov_base = reinterpret_cast<void*>(static_cast<uintptr_t>(it.addr));
+                remote_iov[i].iov_len = it.size;
+                expected += it.size;
+            }
+
+            ssize_t n = process_vm_readv(pid_, local_iov, static_cast<unsigned long>(count),
+                                         remote_iov, static_cast<unsigned long>(count), 0);
+            if (n != static_cast<ssize_t>(expected)) {
+                size_t covered = (n > 0) ? static_cast<size_t>(n) : 0;
+                size_t offset = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& it = items[idx + i];
+                    if (offset + it.size > covered) {
+                        if (!read_raw(it.addr, it.dst, it.size)) {
+                            std::memset(it.dst, 0, it.size);
+                        }
+                    }
+                    offset += it.size;
+                }
+            }
+            idx += count;
+        }
     }
 
 private:
@@ -529,8 +585,27 @@ int main(int argc, char** argv) {
     auto t_start = std::chrono::steady_clock::now();
     int32_t local_team = -1;
     uint64_t frame = 0;
+
+    std::vector<uint64_t> actors;
+    std::vector<uint64_t> valid_actors;
+    std::vector<uint64_t> roots;
+    std::vector<float> hps;
+    std::vector<int32_t> teams;
+    std::vector<BatchItem> batch;
+    std::vector<ActorMeta> metas;
+    std::vector<FVector> locs;
     std::vector<PlayerCandidate> players;
+
+    actors.reserve(1024);
+    valid_actors.reserve(1024);
+    roots.reserve(1024);
+    hps.reserve(1024);
+    teams.reserve(1024);
+    batch.reserve(3072);
+    metas.reserve(64);
+    locs.reserve(64);
     players.reserve(64);
+
     ProcMemClient mem(pid);
 
     while (g_running.load()) {
@@ -565,46 +640,74 @@ int main(int argc, char** argv) {
                     if (arr.count < 60) local_team = -1;
 
                     int cap = (arr.count > 1024) ? 1024 : arr.count;
-                    std::vector<uint64_t> actors(static_cast<size_t>(cap), 0);
+                    actors.assign(static_cast<size_t>(cap), 0);
                     if (mem.read_raw(arr.data, actors.data(), actors.size() * sizeof(uint64_t))) {
                         uint64_t off_root = off("RootComponent");
                         uint64_t off_loc = off("RelativeLocation");
                         uint64_t off_hp = off("Health");
                         uint64_t off_team = off("TeamID");
 
+                        valid_actors.clear();
                         for (int i = 0; i < cap; ++i) {
-                            uint64_t a = actors[static_cast<size_t>(i)];
-                            if (!is_valid_ptr(a)) continue;
+                            if (is_valid_ptr(actors[static_cast<size_t>(i)])) {
+                                valid_actors.push_back(actors[static_cast<size_t>(i)]);
+                            }
+                        }
 
-                            uint64_t root = 0;
-                            float hp = 0.0f;
-                            int32_t team = -999;
+                        size_t nv = valid_actors.size();
+                        roots.assign(nv, 0);
+                        hps.assign(nv, 0.0f);
+                        teams.assign(nv, -999);
+                        batch.clear();
 
-                            if (!mem.read(a + off_root, root) || !is_valid_ptr(root)) continue;
-                            if (off_hp && !mem.read(a + off_hp, hp)) continue;
-                            if (off_team && !mem.read(a + off_team, team)) continue;
+                        for (size_t i = 0; i < nv; ++i) {
+                            uint64_t a = valid_actors[i];
+                            batch.push_back({a + off_root, &roots[i], sizeof(uint64_t)});
+                            if (off_hp) batch.push_back({a + off_hp, &hps[i], sizeof(float)});
+                            if (off_team) batch.push_back({a + off_team, &teams[i], sizeof(int32_t)});
+                        }
+                        mem.read_batch(batch);
 
+                        metas.clear();
+                        for (size_t i = 0; i < nv; ++i) {
+                            if (!is_valid_ptr(roots[i])) continue;
+                            float hp = hps[i];
                             if (!std::isfinite(hp) || hp < 1.5f || hp > 150.0f) continue;
 
+                            int32_t team = teams[i];
                             bool bot = is_bot_team(team);
                             if (!is_player_team(team) && !bot) continue;
 
-                            FVector loc{0, 0, 0};
-                            if (!mem.read(root + off_loc, loc)) continue;
-                            if (!std::isfinite(loc.x) || !std::isfinite(loc.y) || !std::isfinite(loc.z)) continue;
-                            if (std::fabs(loc.x) < 1.0f && std::fabs(loc.y) < 1.0f) continue;
+                            metas.push_back({valid_actors[i], roots[i], hp, team, bot});
+                        }
 
-                            FVector feet{loc.x, loc.y, loc.z - 88.0f};
-                            FVector head{loc.x, loc.y, loc.z + 88.0f};
+                        if (!metas.empty()) {
+                            locs.assign(metas.size(), FVector{0, 0, 0});
+                            batch.clear();
+                            for (size_t i = 0; i < metas.size(); ++i) {
+                                batch.push_back({metas[i].root + off_loc, &locs[i], sizeof(FVector)});
+                            }
+                            mem.read_batch(batch);
 
-                            float cx = 0, cy = 0, cw = 0;
-                            project_clip(view_mat, loc, cx, cy, cw);
+                            for (size_t i = 0; i < metas.size(); ++i) {
+                                const FVector& loc = locs[i];
+                                if (!std::isfinite(loc.x) || !std::isfinite(loc.y) || !std::isfinite(loc.z)) continue;
+                                if (std::fabs(loc.x) < 1.0f && std::fabs(loc.y) < 1.0f) continue;
 
-                            float fx = 0, fy = 0, hx = 0, hy = 0, fw = 0, hw = 0;
-                            bool on_scr = world_to_screen(view_mat, feet, sw, sh, fx, fy, fw) &&
-                                          world_to_screen(view_mat, head, sw, sh, hx, hy, hw);
+                                FVector feet{loc.x, loc.y, loc.z - 88.0f};
+                                FVector head{loc.x, loc.y, loc.z + 88.0f};
 
-                            players.push_back({a, team, bot, hp, loc, on_scr, fx, fy, hx, hy, cx, cy, cw, fw});
+                                float cx = 0, cy = 0, cw = 0;
+                                project_clip(view_mat, loc, cx, cy, cw);
+
+                                float fx = 0, fy = 0, hx = 0, hy = 0, fw = 0, hw = 0;
+                                bool on_scr = world_to_screen(view_mat, feet, sw, sh, fx, fy, fw) &&
+                                              world_to_screen(view_mat, head, sw, sh, hx, hy, hw);
+
+                                players.push_back({metas[i].actor, metas[i].team, metas[i].is_bot,
+                                                   metas[i].hp, loc, on_scr, fx, fy, hx, hy,
+                                                   cx, cy, cw, fw});
+                            }
                         }
 
                         uint64_t local_actor = 0;
