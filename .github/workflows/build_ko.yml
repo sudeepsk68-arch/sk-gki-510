@@ -1,13 +1,9 @@
-name: Build GKI 5.10.246 Stack
+name: Build No-Driver Overlay
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'Makefile'
-      - 'ro_driver.c'
-      - 'ro_probe.cpp'
-      - 'ro_reader.cpp'
       - 'ro_overlay.cpp'
       - '.github/workflows/build_ko.yml'
 
@@ -18,65 +14,45 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build ro_driver.ko with Android 12 5.10 DDK
+      - name: Build stripped ARM64 ro_overlay (no logcat tags)
         run: |
-          docker run --rm \
-            -v "$PWD:/workspace" \
-            -w /workspace \
-            ghcr.io/ylarod/ddk-min:android12-5.10-20260828 \
-            bash -lc '
-              set -e
-              KDIR="${KDIR:-/opt/ddk/kdir/android12-5.10}"
-              if [ ! -d "$KDIR" ]; then
-                KDIR="$(dirname "$(find /opt -maxdepth 4 -name Module.symvers 2>/dev/null | head -n 1)")"
-              fi
-              TARGET_REL="5.10.246-android12-9-00012-g730d06ec05ff-ab15159037"
-              printf "#define UTS_RELEASE \"%s\"\n" "$TARGET_REL" > "$KDIR/include/generated/utsrelease.h"
-              printf "%s\n" "$TARGET_REL" > "$KDIR/include/config/kernel.release"
-              make -C "$KDIR" M=/workspace ARCH=arm64 LLVM=1 KBUILD_MODPOST_WARN=1 modules -j"$(nproc)"
-              if command -v llvm-strip >/dev/null 2>&1; then
-                llvm-strip --strip-debug /workspace/ro_driver.ko
-              fi
-              ls -la /workspace/ro_driver.ko
-            '
-
-      - name: Build ARM64 NDK Binaries (ro_probe, ro_reader, ro_overlay)
-        run: |
+          set -e
           git clone --depth=1 https://github.com/AFan4724/AndroidSurfaceImgui-Enhanced.git /tmp/asi
           HDR_PATH="$(find /tmp/asi -name ANativeWindowCreator.h | head -n 1)"
+          if [ -z "$HDR_PATH" ]; then
+            echo "ERROR: ANativeWindowCreator.h not found"
+            exit 1
+          fi
           HDR_DIR="$(dirname "$HDR_PATH")"
-          echo "Using ANativeWindowCreator.h from $HDR_DIR"
+
+          # Strip AImGui / Android logcat emissions from the header before compiling
+          python3 - "$HDR_PATH" << 'PY'
+          import re, sys
+          p = sys.argv[1]
+          src = open(p, "r", encoding="utf-8", errors="ignore").read()
+          src = re.sub(r'__android_log_print\s*\([^;]*\)\s*;', '((void)0);', src)
+          src = src.replace('"AImGui"', '""')
+          open(p, "w", encoding="utf-8").write(src)
+          PY
 
           NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}"
           TOOLBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -std=c++17 -O2 -Wall -Wextra -static-libstdc++ ro_probe.cpp -o ro_probe
-          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -std=c++17 -O2 -Wall -Wextra -static-libstdc++ ro_reader.cpp -o ro_reader
-          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -std=c++17 -O2 -Wall -Wextra -static-libstdc++ \
+          "$TOOLBIN/clang++" --target=aarch64-linux-android29 -std=c++17 -O2 -DNDEBUG \
+            -fvisibility=hidden -fdata-sections -ffunction-sections \
+            -Wl,--gc-sections -static-libstdc++ \
             -isystem "$HDR_DIR" -isystem /tmp/asi/jni/include \
             ro_overlay.cpp -o ro_overlay -landroid -lEGL -lGLESv3 -llog -ldl -lm
 
-          "$TOOLBIN/llvm-strip" ro_probe ro_reader ro_overlay
-          file ro_probe ro_reader ro_overlay
-          ls -la ro_probe ro_reader ro_overlay
+          "$TOOLBIN/llvm-strip" --strip-all ro_overlay
+          ls -la ro_overlay
 
-      - name: Upload ro_driver.ko
-        uses: actions/upload-artifact@v4
-        with:
-          name: ro_driver-arm64
-          path: ro_driver.ko
-
-      - name: Upload ro_probe
-        uses: actions/upload-artifact@v4
-        with:
-          name: ro_probe-arm64
-          path: ro_probe
-
-      - name: Upload ro_reader
-        uses: actions/upload-artifact@v4
-        with:
-          name: ro_reader-arm64
-          path: ro_reader
+          # Verify zero AImGui strings remain in the binary
+          if strings ro_overlay | grep -qi "AImGui"; then
+            echo "ERROR: AImGui string still found in binary"
+            exit 1
+          fi
+          echo "OK: Zero AImGui strings in ro_overlay"
 
       - name: Upload ro_overlay
         uses: actions/upload-artifact@v4
